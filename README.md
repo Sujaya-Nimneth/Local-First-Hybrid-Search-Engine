@@ -1,82 +1,146 @@
 # sift
 
-Local-first hybrid search engine for code and text.
+Local-first hybrid search for code and docs. One Rust binary, no server.
 
-## Features
+## Problem
 
-- BLAKE3 content-addressed incremental indexing with exact add/modify/unchanged/delete diffing
-- SQLite storage in WAL mode with FTS5 (Porter + unicode61), foreign keys, and transactional batch writes
-- AST-aware chunking for Rust, TypeScript/JavaScript, Python, and Go via tree-sitter
-- Markdown chunking by heading hierarchy with heading breadcrumbs preserved in every chunk
-- PDF text extraction isolated from panics: encrypted, truncated, and corrupted PDFs are recorded as skipped instead of aborting a run
-- Plain-text sliding-window fallback with configurable overlap
-- Offline quantized ONNX embeddings (`BGESmallENV15Q` by default) cached in the user's local data directory, with micro-batching and memory-bounded ingestion
-- Persistent HNSW vector index (usearch, cosine, f16) keyed directly by SQLite `chunk.id`, with tombstones and crash-safe atomic saves
-- `sift doctor` detects and repairs drift between SQLite chunks and the vector index
-- Hybrid query engine: concurrent BM25 and HNSW retrieval fused with Reciprocal Rank Fusion (`k=60` by default, configurable lexical/semantic weights)
-- FTS5 queries are reduced to quoted alphanumeric terms, so `foo::bar()`, `a-b`, and unterminated quotes never cause syntax errors
-- Structured filters (`--ext`, `--path`), compact highlighted snippets, `--explain` ranks, JSON output, and per-stage timing
-- Live directory watching with a configurable debounce window, `.gitignore`/exclude-aware event filtering, burst coalescing, and reconciliation scans for dropped filesystem events
-- Single-watcher lock, graceful SIGINT/SIGTERM shutdown with a final flush, and atomic vector-index saves that concurrent queries can read safely
-- Parallel ingestion with rayon and bounded SQLite write batches
-- Idempotent re-indexing: an unchanged project performs zero chunk and zero vector writes
+Most code search is either lexical (fast, exact, blind to paraphrase) or
+vector-only (semantic, imprecise on identifiers). Hosted systems add a service,
+a network hop, and a second copy of your source. sift keeps both retrievers in
+one process over a local index: SQLite FTS5 for BM25, usearch HNSW for vectors,
+and Reciprocal Rank Fusion to combine them.
 
-## Usage
+## Architecture
 
-```sh
-sift init                    # create .sift/ and the index database
-sift model download          # cache the quantized embedding model
-sift index <path>            # index text, code, and vectors
-sift index <path> --offline  # fail instead of touching the network
-sift index <path> --no-embed # full-text only, no model needed
-sift doctor                  # compare SQLite chunks with the HNSW index
-sift doctor --repair         # rebuild vectors from stored chunk content
-sift status                  # show index statistics
+```mermaid
+flowchart LR
+  FS[Filesystem] --> W[watcher / scanner]
+  W --> C[chunker]
+  C --> E[embedder]
+  C --> S[(SQLite WAL + FTS5)]
+  E --> V[(usearch HNSW)]
+  Q[query] --> B[BM25]
+  Q --> E2[query embedder]
+  E2 --> H[HNSW search]
+  B --> R[RRF]
+  H --> R
+  R --> O[results]
+  S --> B
+  V --> H
 ```
 
-### Query
+- SQLite is the source of truth for files and chunks. FTS5 serves BM25.
+- usearch is a derived cache keyed by `chunk.id`; it can be rebuilt from SQLite.
+- The watcher coalesces filesystem events. Queries read SQLite WAL snapshots
+  and atomic vector-index snapshots while indexing is in flight.
+
+## Quickstart
 
 ```sh
-sift "parse config"                                # shorthand, hybrid by default
-sift query "parse config" --mode hybrid
-sift query "parse config" --mode bm25 --ext rs,md --path src --limit 5
-sift query "parse config" --json --explain --timing
+cargo install --path .
+sift init && sift index .
+sift "parse config"
 ```
 
-Modes are `hybrid` (default), `bm25`, and `vector`. Hybrid scores use
-`w_bm25 / (k + rank_bm25) + w_vec / (k + rank_vec)`; adjust with `--k`,
-`--bm25-weight`, and `--vector-weight`. `--ext` takes comma-separated
-extensions, `--path` accepts a prefix or glob, and `--limit` caps results.
-`--explain` adds individual BM25/vector ranks and raw scores; `--timing`
-reports embed, BM25, HNSW, fusion, and total latencies.
+The first `sift index` downloads the quantized ONNX model into the platform
+local data directory. Use `sift model download` to prefetch it, `--offline` to
+refuse network access, or `--no-embed` for FTS-only operation.
 
-Terminal output is colored when stdout is a TTY. JSON snippets mark matches
-with `[[term]]`; the terminal renderer converts those markers to color.
+## Benchmarks
 
-### Watch
+Measured 2026-12-11 on macOS 27.2.1 (arm64), Apple M2, 16 GiB RAM, release
+build. Corpus: deterministic synthetic mix of Rust and Markdown, 10 chunks per
+file, 30 labeled queries (15 exact identifiers, 15 natural-language
+paraphrases). Reproduce:
 
 ```sh
-sift watch .                         # watch the project, re-index on changes
-sift watch src docs --debounce-ms 300
-sift watch . --no-embed              # full-text only
+cargo run --release --bin bench_eval -- --chunks 10000
+cargo run --release --bin bench_eval -- --chunks 50000
 ```
 
-`watch` performs a startup scan, then coalesces filesystem events into
-debounced batches. Events inside `.sift`, `.git`, hidden paths, and custom
-excludes are ignored; `.gitignore` is applied by the scanner on every pass.
-A reconciliation scan follows each batch so dropped OS events still converge.
-Only one watcher may hold `.sift/watch.lock`. `SIGINT`/`SIGTERM` trigger a
-final flush and atomic vector-index save before exit. Queries keep working
-during re-indexing through SQLite WAL snapshots and atomic vector-index
-renames.
+### Indexing
 
-`sift scan` is an alias for `sift index`. Exclude globs can be added to
-`.sift/config.json` or passed with `--exclude`. `--batch-size` controls files
-per SQLite transaction; `--embed-batch-size` controls ONNX micro-batches.
+| corpus | cold | incremental (1%) | no-op |
+|---|---:|---:|---:|
+| 10k chunks / 1k files | 54.7 s · 182.9 chunks/s · 18.3 files/s | 0.63 s · 158.6 chunks/s | 0.02 s |
+| 50k chunks / 5k files | 297.1 s · 168.3 chunks/s · 16.8 files/s | 3.56 s · 140.4 chunks/s | 0.11 s |
 
-The model cache defaults to the platform local data directory (for example
-`~/Library/Application Support/sift/models` on macOS) and can be overridden
-with `SIFT_MODEL_DIR`.
+Cold indexing includes ONNX embedding. Incremental rewrites 1% of files.
+
+### Query latency (50k chunks)
+
+| mode | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| BM25 | 0.31 ms | 0.37 ms | 0.39 ms |
+| Vector | 11.04 ms | 12.27 ms | 12.43 ms |
+| Hybrid RRF | 11.16 ms | 12.35 ms | 12.62 ms |
+
+Vector and hybrid latency is dominated by the query embedding. BM25 is
+sub-millisecond.
+
+### Retrieval quality
+
+| corpus | mode | Recall@10 | MRR@10 | Recall@10 (identifier) | Recall@10 (NL) |
+|---|---|---:|---:|---:|---:|
+| 10k | BM25 | 0.500 | 0.500 | 1.000 | 0.000 |
+| 10k | Vector | 0.500 | 0.433 | 0.200 | 0.800 |
+| 10k | **Hybrid** | **0.900** | **0.728** | **1.000** | **0.800** |
+| 50k | BM25 | 0.500 | 0.500 | 1.000 | 0.000 |
+| 50k | Vector | 0.367 | 0.339 | 0.000 | 0.733 |
+| 50k | **Hybrid** | **0.867** | **0.622** | **1.000** | **0.733** |
+
+BM25 wins exact identifiers; vectors win paraphrases; RRF takes both. Hybrid
+identifier MRR is below BM25 alone because a vector hit can outrank the exact
+match; overall MRR still improves.
+
+### Memory and disk
+
+| corpus | peak RSS | index size | index / source |
+|---|---:|---:|---:|
+| 10k chunks | 387.5 MiB | 15.07 MiB | 17.6× |
+| 50k chunks | 431.4 MiB | 59.50 MiB | 13.8× |
+
+Peak RSS includes the ONNX model. The synthetic source is unusually dense;
+treat the index/source ratio as a shape, not a universal constant.
+
+Criterion microbenchmarks: RRF over 100 BM25 + 100 vector candidates ≈ 21 µs;
+AST chunking of 500 Rust functions ≈ 2.3 ms.
+
+## Trade-offs
+
+- [ADR 0001: SQLite FTS5 + usearch](docs/adr/0001-sqlite-fts5-and-usearch-storage.md)
+- [ADR 0002: AST-aware chunking](docs/adr/0002-ast-aware-chunking.md)
+- [ADR 0003: RRF over score normalization](docs/adr/0003-rrf-over-score-normalization.md)
+
+## Failure modes
+
+- **Malformed input**: binary sniffing skips null-byte files; PDF extraction is
+  panic-isolated; unreadable or unsupported files are recorded as skipped and
+  never abort a run.
+- **Crash during indexing**: each file's chunks are replaced in one SQLite
+  transaction. A failed batch rolls back.
+- **Crash during vector save**: the HNSW index is written to `.tmp` and
+  atomically renamed; readers see the previous or next complete snapshot.
+- **Lexical/vector drift**: `sift doctor` reports missing and orphan vectors;
+  `--repair` rebuilds from SQLite chunk content.
+- **Duplicate watchers**: `.sift/watch.lock` holds an advisory lock and PID.
+- **Shutdown**: SIGINT/SIGTERM triggers a final reconciliation scan and atomic
+  vector save.
+- **Dropped filesystem events**: the watcher reconciles after each batch and
+  stops once a scan observes no changes.
+
+## Commands
+
+```sh
+sift init
+sift index <path> [--offline|--no-embed] [--batch-size N]
+sift watch <path>... [--debounce-ms 300]
+sift query "<text>" [--mode hybrid|bm25|vector] [--ext rs,md] [--path src] [--json] [--explain] [--timing]
+sift "<text>"
+sift model download [--model NAME]
+sift doctor [--repair]
+sift status
+```
 
 ## Development
 
@@ -84,26 +148,9 @@ with `SIFT_MODEL_DIR`.
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
+cargo bench --bench rrf --bench chunking
 ```
 
-The default suite uses a deterministic mock embedder and never touches the
-network. The real ONNX model test is ignored by default:
-
-```sh
-cargo test --all-features -- --ignored
-```
-
-## Layout
-
-- `src/config.rs` — project discovery, `.sift/` paths, exclude configuration
-- `src/error.rs` — error type and result alias
-- `src/storage/` — SQLite connection, migrations, FTS5, transactional and batched writes
-- `src/scanner/` — ignore-aware traversal, BLAKE3 hashing, binary sniffing, diffing
-- `src/chunker/` — unified `Chunk` model, tree-sitter code chunking, Markdown, PDF, text fallback
-- `src/embedder/` — `Embedder` trait, deterministic mock, quantized ONNX backend, model cache
-- `src/vector_index.rs` — usearch HNSW index with atomic persistence
-- `src/search/` — safe BM25 queries, HNSW retrieval, RRF fusion, filters, snippets
-- `src/doctor.rs` — chunk/vector consistency checks and rebuild
-- `src/watcher/` — debounced directory watching, event filtering, lock guard, graceful shutdown
-- `src/indexer.rs` — parallel scan → chunk → embed → batched storage pipeline
-- `src/cli.rs` — clap commands (`init`, `status`, `index`, `query`, `model`, `doctor`, `watch`)
+The default test suite uses a deterministic mock embedder and never touches
+the network. The real ONNX tests are ignored by default:
+`cargo test --all-features -- --ignored`.

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
-pub(crate) struct Candidate {
+pub struct Candidate {
     pub chunk_id: i64,
     pub path: String,
     pub start_line: i64,
@@ -17,7 +17,7 @@ pub(crate) struct Candidate {
     pub score: f32,
 }
 
-pub(crate) struct FusionOptions {
+pub struct FusionOptions {
     pub k: f32,
     pub bm25_weight: f32,
     pub vector_weight: f32,
@@ -26,7 +26,7 @@ pub(crate) struct FusionOptions {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FusedResult {
+pub struct FusedResult {
     pub chunk_id: i64,
     pub path: String,
     pub start_line: i64,
@@ -58,7 +58,7 @@ impl FusedResult {
     }
 }
 
-pub(crate) fn fuse(
+pub fn fuse(
     bm25: Vec<Candidate>,
     vector: Vec<Candidate>,
     options: &FusionOptions,
