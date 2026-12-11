@@ -14,12 +14,9 @@ use std::time::UNIX_EPOCH;
 use ignore::WalkBuilder;
 use ignore::overrides::{Override, OverrideBuilder};
 
+use crate::chunker::{ChunkOptions, chunk_file};
 use crate::error::{Error, Result};
-use crate::storage::{FileRecord, Storage};
-
-mod chunker;
-
-pub use chunker::{MAX_CHUNK_BYTES, MAX_CHUNK_LINES, chunk_content, detect_symbol};
+use crate::storage::{ChunkInput, FileRecord, Storage};
 
 /// Number of leading bytes inspected for null bytes before hashing.
 const SNIFF_BYTES: usize = 8 * 1024;
@@ -247,8 +244,19 @@ pub fn apply(storage: &mut Storage, diff: &ScanDiff) -> Result<ApplyStats> {
 
     for discovered in diff.added.iter().chain(diff.modified.iter()) {
         let bytes = fs::read(&discovered.abs_path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let chunks = chunk_content(&text);
+        let chunks = chunk_file(&discovered.abs_path, &bytes, &ChunkOptions::default())
+            .map_err(|error| Error::Scan(format!("{}: {error}", discovered.path)))?;
+        let chunks: Vec<ChunkInput> = chunks
+            .into_iter()
+            .enumerate()
+            .map(|(index, chunk)| ChunkInput {
+                chunk_index: index as i64,
+                start_line: chunk.start_line,
+                end_line: chunk.end_line,
+                symbol_name: chunk.symbol_name,
+                content: chunk.content,
+            })
+            .collect();
 
         let record = FileRecord {
             path: discovered.path.clone(),
@@ -302,6 +310,7 @@ pub fn file_type_for(path: &Path) -> &'static str {
         "html" | "htm" => "html",
         "css" => "css",
         "scss" | "sass" => "scss",
+        "pdf" => "pdf",
         "txt" => "text",
         _ => "text",
     }
@@ -322,7 +331,8 @@ fn hash_file(path: &Path) -> Result<Option<(String, u64)>> {
     }
     buffer.truncate(filled);
 
-    if buffer.contains(&0) {
+    // PDFs are binary documents that still belong in the index.
+    if buffer.contains(&0) && !looks_like_pdf(path, &buffer) {
         return Ok(None);
     }
 
@@ -334,6 +344,15 @@ fn hash_file(path: &Path) -> Result<Option<(String, u64)>> {
         hasher.finalize().to_hex().to_string(),
         filled as u64 + rest,
     )))
+}
+
+fn looks_like_pdf(path: &Path, buffer: &[u8]) -> bool {
+    let extension_is_pdf = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
+
+    extension_is_pdf || buffer.starts_with(b"%PDF-")
 }
 
 fn build_overrides(root: &Path, excludes: &[String]) -> Result<Override> {
@@ -410,11 +429,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let text = dir.path().join("text.txt");
         let binary = dir.path().join("binary.bin");
+        let pdf = dir.path().join("document.pdf");
         fs::write(&text, b"hello world").unwrap();
         fs::write(&binary, [b'a', 0, b'b']).unwrap();
+        fs::write(&pdf, [b'%', b'P', b'D', b'F', b'-', 0, 1, 2]).unwrap();
 
         assert!(hash_file(&text).unwrap().is_some());
         assert!(hash_file(&binary).unwrap().is_none());
+        assert!(
+            hash_file(&pdf).unwrap().is_some(),
+            "PDFs must not be skipped as binary"
+        );
     }
 
     #[test]

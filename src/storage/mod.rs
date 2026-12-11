@@ -130,75 +130,52 @@ impl Storage {
     pub fn upsert_file(&mut self, file: &FileRecord, chunks: &[ChunkInput]) -> Result<i64> {
         let indexed_at = now_unix();
         let tx = self.conn.transaction()?;
-
-        tx.execute(
-            "INSERT INTO files (path, blake3_hash, mtime, size, file_type, indexed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(path) DO UPDATE SET
-                 blake3_hash = excluded.blake3_hash,
-                 mtime = excluded.mtime,
-                 size = excluded.size,
-                 file_type = excluded.file_type,
-                 indexed_at = excluded.indexed_at",
-            params![
-                file.path,
-                file.blake3_hash,
-                file.mtime,
-                file.size,
-                file.file_type,
-                indexed_at
-            ],
-        )?;
-
-        let file_id: i64 = tx.query_row(
-            "SELECT id FROM files WHERE path = ?1",
-            [&file.path],
-            |row| row.get(0),
-        )?;
-
-        tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])?;
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO chunks
-                     (file_id, chunk_index, start_line, end_line, symbol_name, content)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for chunk in chunks {
-                stmt.execute(params![
-                    file_id,
-                    chunk.chunk_index,
-                    chunk.start_line,
-                    chunk.end_line,
-                    chunk.symbol_name,
-                    chunk.content
-                ])?;
-            }
-        }
-
+        let file_id = write_file(&tx, file, chunks, indexed_at)?;
         tx.commit()?;
         Ok(file_id)
+    }
+
+    /// Atomically insert or replace a bounded batch of files and their chunks.
+    ///
+    /// A single transaction covers the whole batch: if any file fails, every
+    /// file in the batch is rolled back.
+    pub fn upsert_batch(&mut self, files: &[(FileRecord, Vec<ChunkInput>)]) -> Result<usize> {
+        if files.is_empty() {
+            return Ok(0);
+        }
+
+        let indexed_at = now_unix();
+        let tx = self.conn.transaction()?;
+        for (file, chunks) in files {
+            write_file(&tx, file, chunks, indexed_at)?;
+        }
+        tx.commit()?;
+        Ok(files.len())
     }
 
     /// Delete a file and its chunks. Returns whether a row was removed.
     pub fn delete_file(&mut self, path: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
-        let file_id: Option<i64> = tx
-            .query_row("SELECT id FROM files WHERE path = ?1", [path], |row| {
-                row.get(0)
-            })
-            .optional()?;
-
-        let Some(file_id) = file_id else {
-            tx.commit()?;
-            return Ok(false);
-        };
-
-        // Delete chunks explicitly so the FTS cleanup triggers always fire.
-        tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])?;
-        tx.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+        let removed = remove_file(&tx, path)?;
         tx.commit()?;
-        Ok(true)
+        Ok(removed)
+    }
+
+    /// Delete a batch of files and their chunks in one transaction.
+    pub fn delete_files(&mut self, paths: &[String]) -> Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut removed = 0;
+        for path in paths {
+            if remove_file(&tx, path)? {
+                removed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Index statistics for `sift status`.
@@ -251,6 +228,77 @@ impl Storage {
         }
         Ok(hits)
     }
+}
+
+fn write_file(
+    conn: &Connection,
+    file: &FileRecord,
+    chunks: &[ChunkInput],
+    indexed_at: i64,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO files (path, blake3_hash, mtime, size, file_type, indexed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(path) DO UPDATE SET
+             blake3_hash = excluded.blake3_hash,
+             mtime = excluded.mtime,
+             size = excluded.size,
+             file_type = excluded.file_type,
+             indexed_at = excluded.indexed_at",
+        params![
+            file.path,
+            file.blake3_hash,
+            file.mtime,
+            file.size,
+            file.file_type,
+            indexed_at
+        ],
+    )?;
+
+    let file_id: i64 = conn.query_row(
+        "SELECT id FROM files WHERE path = ?1",
+        [&file.path],
+        |row| row.get(0),
+    )?;
+
+    conn.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])?;
+
+    {
+        let mut stmt = conn.prepare(
+            "INSERT INTO chunks
+                 (file_id, chunk_index, start_line, end_line, symbol_name, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for chunk in chunks {
+            stmt.execute(params![
+                file_id,
+                chunk.chunk_index,
+                chunk.start_line,
+                chunk.end_line,
+                chunk.symbol_name,
+                chunk.content
+            ])?;
+        }
+    }
+
+    Ok(file_id)
+}
+
+fn remove_file(conn: &Connection, path: &str) -> Result<bool> {
+    let file_id: Option<i64> = conn
+        .query_row("SELECT id FROM files WHERE path = ?1", [path], |row| {
+            row.get(0)
+        })
+        .optional()?;
+
+    let Some(file_id) = file_id else {
+        return Ok(false);
+    };
+
+    // Delete chunks explicitly so the FTS cleanup triggers always fire.
+    conn.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])?;
+    conn.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+    Ok(true)
 }
 
 fn configure(conn: &Connection) -> Result<()> {
@@ -453,5 +501,58 @@ mod tests {
         let storage = Storage::open(&db_path).unwrap();
         assert_eq!(storage.stats().unwrap().files, 1);
         assert_eq!(storage.search_chunks("persisted", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn batch_upsert_writes_all_files() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let batch = vec![
+            (file("a.rs", "hash-a"), vec![chunk(0, "alpha body")]),
+            (file("b.rs", "hash-b"), vec![chunk(0, "beta body")]),
+        ];
+
+        let written = storage.upsert_batch(&batch).unwrap();
+
+        assert_eq!(written, 2);
+        assert_eq!(storage.stats().unwrap().files, 2);
+        assert_eq!(storage.search_chunks("alpha", 10).unwrap().len(), 1);
+        assert_eq!(storage.search_chunks("beta", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_batch_rolls_back_every_file() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let batch = vec![
+            (file("good.rs", "hash-good"), vec![chunk(0, "good body")]),
+            (
+                file("bad.rs", "hash-bad"),
+                vec![chunk(0, "first"), chunk(0, "duplicate index")],
+            ),
+        ];
+
+        assert!(storage.upsert_batch(&batch).is_err());
+
+        assert_eq!(storage.stats().unwrap().files, 0);
+        assert!(storage.search_chunks("good", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_files_batch_removes_requested_files() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_batch(&[
+                (file("a.rs", "ha"), vec![chunk(0, "alpha body")]),
+                (file("b.rs", "hb"), vec![chunk(0, "beta body")]),
+                (file("c.rs", "hc"), vec![chunk(0, "gamma body")]),
+            ])
+            .unwrap();
+
+        let removed = storage
+            .delete_files(&["a.rs".to_string(), "missing.rs".to_string()])
+            .unwrap();
+
+        assert_eq!(removed, 1);
+        assert_eq!(storage.stats().unwrap().files, 2);
+        assert!(storage.search_chunks("alpha", 10).unwrap().is_empty());
     }
 }
