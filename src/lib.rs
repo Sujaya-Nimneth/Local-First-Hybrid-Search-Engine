@@ -10,7 +10,10 @@
 pub mod chunker;
 pub mod cli;
 pub mod config;
+pub mod doctor;
+pub mod embedder;
 pub mod error;
 pub mod indexer;
 pub mod scanner;
 pub mod storage;
+pub mod vector_index;

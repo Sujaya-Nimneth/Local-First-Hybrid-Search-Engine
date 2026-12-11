@@ -23,7 +23,7 @@ fn init_scan_and_status_work_end_to_end() {
 
     let scan = sift()
         .current_dir(dir.path())
-        .args(["scan", "."])
+        .args(["scan", ".", "--no-embed"])
         .output()
         .unwrap();
     assert!(
@@ -74,7 +74,7 @@ fn index_reports_structured_pdf_warnings_and_is_idempotent() {
 
     let first = sift()
         .current_dir(dir.path())
-        .args(["index", "."])
+        .args(["index", ".", "--no-embed"])
         .output()
         .unwrap();
     assert!(
@@ -99,7 +99,7 @@ fn index_reports_structured_pdf_warnings_and_is_idempotent() {
 
     let second = sift()
         .current_dir(dir.path())
-        .args(["index", "."])
+        .args(["index", ".", "--no-embed"])
         .output()
         .unwrap();
     assert!(second.status.success());
@@ -129,5 +129,70 @@ fn status_without_init_fails_with_guidance() {
     assert!(
         stderr.contains("run `sift init` first"),
         "unexpected error: {stderr}"
+    );
+}
+
+#[test]
+fn offline_index_without_cached_model_fails_with_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let model_dir = tempfile::tempdir().unwrap();
+
+    let init = sift().current_dir(dir.path()).arg("init").output().unwrap();
+    assert!(init.status.success());
+    fs::write(dir.path().join("hello.txt"), "hello\n").unwrap();
+
+    let output = sift()
+        .current_dir(dir.path())
+        .env("SIFT_MODEL_DIR", model_dir.path())
+        .args(["index", ".", "--offline"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("sift model download"),
+        "unexpected error: {stderr}"
+    );
+}
+
+#[test]
+fn doctor_reports_missing_vectors_for_fts_only_index() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let init = sift().current_dir(dir.path()).arg("init").output().unwrap();
+    assert!(init.status.success());
+    fs::write(dir.path().join("hello.txt"), "hello world\n").unwrap();
+
+    let index = sift()
+        .current_dir(dir.path())
+        .args(["index", ".", "--no-embed"])
+        .output()
+        .unwrap();
+    assert!(
+        index.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+
+    let doctor = sift()
+        .current_dir(dir.path())
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(
+        doctor.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        stdout.contains("sqlite chunks: 1"),
+        "unexpected doctor output: {stdout}"
+    );
+    assert!(
+        stdout.contains("INCONSISTENT (vector index missing)"),
+        "unexpected doctor output: {stdout}"
     );
 }

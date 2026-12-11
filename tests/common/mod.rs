@@ -6,9 +6,11 @@ use std::fs;
 use std::path::Path;
 
 use sift::config::Config;
+use sift::embedder::Embedder;
 use sift::indexer::{self, IndexOptions, IndexReport};
 use sift::scanner::{self, ScanDiff, ScanOptions};
 use sift::storage::Storage;
+use sift::vector_index::VectorIndex;
 
 /// A temporary project with an initialized index.
 pub struct TestProject {
@@ -48,6 +50,26 @@ impl TestProject {
 
     pub fn index(&mut self, options: &IndexOptions) -> IndexReport {
         indexer::index(&mut self.storage, &self.config.root, options).expect("index project")
+    }
+
+    pub fn index_embedded(
+        &mut self,
+        options: &IndexOptions,
+        embedder: &dyn Embedder,
+        vectors: &VectorIndex,
+    ) -> IndexReport {
+        indexer::index_with_embeddings(
+            &mut self.storage,
+            &self.config.root,
+            options,
+            embedder,
+            vectors,
+        )
+        .expect("index project with embeddings")
+    }
+
+    pub fn vector_path(&self) -> std::path::PathBuf {
+        self.config.vector_path()
     }
 
     pub fn write(&self, relative: &str, contents: impl AsRef<[u8]>) {
