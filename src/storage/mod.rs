@@ -238,6 +238,21 @@ impl Storage {
         Ok(chunks)
     }
 
+    /// Project-relative path owning a chunk id.
+    pub fn chunk_path(&self, chunk_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT f.path
+                 FROM chunks c
+                 JOIN files f ON f.id = c.file_id
+                 WHERE c.id = ?1",
+                [chunk_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Chunk ids grouped by file path, for vector tombstones.
     pub fn chunk_ids_for_paths(&self, paths: &[String]) -> Result<HashMap<String, Vec<i64>>> {
         let mut grouped = HashMap::new();
@@ -685,6 +700,18 @@ mod tests {
 
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].content, "stored content");
+    }
+
+    #[test]
+    fn chunk_path_returns_owning_file() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_file(&file("a.rs", "ha"), &[chunk(0, "content")])
+            .unwrap();
+        let id = storage.all_chunk_ids().unwrap()[0];
+
+        assert_eq!(storage.chunk_path(id).unwrap().as_deref(), Some("a.rs"));
+        assert_eq!(storage.chunk_path(999).unwrap(), None);
     }
 
     #[test]
