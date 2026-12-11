@@ -18,3 +18,4 @@ pub mod scanner;
 pub mod search;
 pub mod storage;
 pub mod vector_index;
+pub mod watcher;

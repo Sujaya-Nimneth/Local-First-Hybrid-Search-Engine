@@ -2,7 +2,9 @@
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -18,6 +20,7 @@ use crate::search::{
 };
 use crate::storage::Storage;
 use crate::vector_index::VectorIndex;
+use crate::watcher::{WatchBatch, WatchLock, WatchOptions, Watcher};
 
 /// Local-first hybrid search engine.
 #[derive(Debug, Parser)]
@@ -81,6 +84,30 @@ pub enum Command {
         /// Never access the network when repairing.
         #[arg(long)]
         offline: bool,
+    },
+    /// Watch directories and re-index on changes.
+    Watch {
+        /// Directories to watch. Defaults to the current directory.
+        #[arg(value_name = "PATH", default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// Debounce window in milliseconds.
+        #[arg(long, default_value_t = 300)]
+        debounce_ms: u64,
+        /// Maximum files per SQLite write transaction.
+        #[arg(long, default_value_t = 64)]
+        batch_size: usize,
+        /// Maximum texts per embedding micro-batch.
+        #[arg(long, default_value_t = 32)]
+        embed_batch_size: usize,
+        /// Never access the network; fail if the model is not cached.
+        #[arg(long)]
+        offline: bool,
+        /// Skip embedding and vector indexing (full-text only).
+        #[arg(long)]
+        no_embed: bool,
+        /// Additional exclude glob, relative to the project root. Repeatable.
+        #[arg(long = "exclude", value_name = "GLOB")]
+        exclude: Vec<String>,
     },
 }
 
@@ -185,6 +212,23 @@ pub fn run() -> Result<()> {
             ModelCommand::Download { model } => cmd_model_download(model.as_deref()),
         },
         Some(Command::Doctor { repair, offline }) => cmd_doctor(repair, offline),
+        Some(Command::Watch {
+            paths,
+            debounce_ms,
+            batch_size,
+            embed_batch_size,
+            offline,
+            no_embed,
+            exclude,
+        }) => cmd_watch(
+            &paths,
+            debounce_ms,
+            batch_size,
+            embed_batch_size,
+            offline,
+            no_embed,
+            &exclude,
+        ),
         None => {
             if cli.shorthand.text.is_empty() {
                 return Err(Error::Config(
@@ -610,6 +654,154 @@ fn render_snippet(snippet: &str, color: bool) -> String {
     } else {
         snippet.replace("[[", "").replace("]]", "")
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_watch(
+    paths: &[PathBuf],
+    debounce_ms: u64,
+    batch_size: usize,
+    embed_batch_size: usize,
+    offline: bool,
+    no_embed: bool,
+    extra_excludes: &[String],
+) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let config = Config::discover(&cwd)?;
+
+    // Install the handler before acquiring the lock so that observing the
+    // lock file guarantees a graceful shutdown is wired up.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    ctrlc::set_handler(move || {
+        flag.store(true, Ordering::SeqCst);
+    })
+    .map_err(|error| Error::Config(format!("failed to install signal handler: {error}")))?;
+
+    let mut watch_paths = Vec::new();
+    for path in paths {
+        let candidate = if path.is_absolute() {
+            path.clone()
+        } else {
+            cwd.join(path)
+        };
+        let canonical = candidate
+            .canonicalize()
+            .map_err(|error| Error::InvalidPath(format!("{}: {error}", candidate.display())))?;
+        if !canonical.starts_with(&config.root) {
+            return Err(Error::InvalidPath(format!(
+                "{} is outside the project root {}",
+                canonical.display(),
+                config.root.display()
+            )));
+        }
+        if !canonical.is_dir() {
+            return Err(Error::InvalidPath(format!(
+                "{} is not a directory",
+                canonical.display()
+            )));
+        }
+        if !watch_paths.contains(&canonical) {
+            watch_paths.push(canonical);
+        }
+    }
+
+    let _lock = WatchLock::acquire(&config.sift_dir)?;
+    let mut storage = Storage::open(&config.db_path)?;
+
+    let mut options = IndexOptions::new(&config.root);
+    let mut excludes = config.exclude.clone();
+    excludes.extend(extra_excludes.iter().cloned());
+    options.scan.excludes = excludes;
+    options.batch_size = batch_size;
+    options.micro_batch_size = embed_batch_size;
+    options.progress = None;
+
+    let vectors: Option<VectorIndex>;
+    let embedder: Option<OnnxEmbedder>;
+
+    if no_embed {
+        vectors = None;
+        embedder = None;
+    } else {
+        let embedder_config = EmbedderConfig {
+            offline,
+            micro_batch_size: embed_batch_size,
+            ..EmbedderConfig::default()
+        };
+        let loaded = OnnxEmbedder::load(&embedder_config)?;
+        let vector_path = config.vector_path();
+
+        if vector_path.exists() {
+            let metadata = VectorIndex::metadata(&vector_path)?;
+            if metadata.dimensions != loaded.dimensions() {
+                return Err(Error::Search(format!(
+                    "vector index has {} dimensions but the embedder produces {}; run `sift doctor --repair`",
+                    metadata.dimensions,
+                    loaded.dimensions()
+                )));
+            }
+        }
+
+        vectors = Some(VectorIndex::open(&vector_path, loaded.dimensions())?);
+        embedder = Some(loaded);
+    }
+
+    println!(
+        "Watching {} path(s) with a {}ms debounce",
+        watch_paths.len(),
+        debounce_ms.max(1)
+    );
+
+    let watch_options = WatchOptions {
+        debounce: Duration::from_millis(debounce_ms.max(1)),
+        index: options,
+        watch_paths,
+    };
+    let embedder_ref: Option<&dyn Embedder> =
+        embedder.as_ref().map(|embedder| embedder as &dyn Embedder);
+    let mut watcher = Watcher::new(
+        &mut storage,
+        vectors.as_ref(),
+        embedder_ref,
+        config.root.clone(),
+        watch_options,
+    )?;
+
+    let mut on_batch = |batch: WatchBatch| {
+        let report = &batch.report;
+        let label = if batch.initial {
+            "initial".to_string()
+        } else {
+            format!("{} path(s)", batch.triggered_paths)
+        };
+        println!(
+            "[{label}] +{} ~{} -{} ({} chunk(s), {} vector(s))",
+            report.added,
+            report.modified,
+            report.deleted,
+            report.chunks_written,
+            report.vectors_written
+        );
+
+        for skipped in &report.skipped {
+            let warning = serde_json::json!({
+                "event": "skipped_file",
+                "path": skipped.path,
+                "kind": skipped.kind,
+                "reason": skipped.reason,
+            });
+            eprintln!("{warning}");
+        }
+    };
+
+    let report = watcher.run(shutdown, &mut on_batch)?;
+
+    println!(
+        "Stopped after {} batch(es): {} file(s) written, {} deleted, {} vector(s) written",
+        report.batches, report.files_written, report.files_deleted, report.vectors_written
+    );
+    Ok(())
 }
 
 fn relative_time(timestamp: i64) -> String {

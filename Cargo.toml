@@ -6,12 +6,16 @@ edition = "2024"
 [dependencies]
 blake3 = "1.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = { version = "3.5.4", features = ["termination"] }
 dirs = "7.0.0"
 fastembed = { version = "7.8.2", default-features = false, features = ["onnx", "ort-download-binaries-native-tls", "hf-hub-native-tls", "onig"] }
+fs2 = "0.4.3"
 globset = "0.4.22"
 hf-hub = { version = "0.5.0", default-features = false }
 ignore = "0.4.35"
 indicatif = "0.18.6"
+notify = "9.0.0"
+notify-debouncer-mini = "0.8.0"
 pdf-extract = "0.12.1"
 rayon = "1.12.0"
 regex = "1.13.2"

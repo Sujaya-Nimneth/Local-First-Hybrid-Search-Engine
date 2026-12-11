@@ -1,7 +1,8 @@
 //! End-to-end smoke tests for the binary.
 
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn sift() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sift"))
@@ -305,6 +306,63 @@ fn query_filters_and_empty_queries_are_handled() {
         .unwrap();
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("query text is required"));
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_lock_rejects_a_second_watcher_and_sigint_stops_gracefully() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let init = sift().current_dir(dir.path()).arg("init").output().unwrap();
+    assert!(init.status.success());
+    fs::write(dir.path().join("hello.txt"), "hello\n").unwrap();
+
+    let mut first = sift()
+        .current_dir(dir.path())
+        .args(["watch", ".", "--no-embed", "--debounce-ms", "50"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let lock = dir.path().join(".sift/watch.lock");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !lock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "watcher did not create its lock file"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let second = sift()
+        .current_dir(dir.path())
+        .args(["watch", ".", "--no-embed"])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("another watcher"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let pid = first.id().to_string();
+    let signal = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert!(signal.success());
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = first.try_wait().unwrap() {
+            assert!(status.success(), "watcher exited with {status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watcher did not stop after SIGINT"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

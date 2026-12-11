@@ -16,6 +16,8 @@ Local-first hybrid search engine for code and text.
 - Hybrid query engine: concurrent BM25 and HNSW retrieval fused with Reciprocal Rank Fusion (`k=60` by default, configurable lexical/semantic weights)
 - FTS5 queries are reduced to quoted alphanumeric terms, so `foo::bar()`, `a-b`, and unterminated quotes never cause syntax errors
 - Structured filters (`--ext`, `--path`), compact highlighted snippets, `--explain` ranks, JSON output, and per-stage timing
+- Live directory watching with a configurable debounce window, `.gitignore`/exclude-aware event filtering, burst coalescing, and reconciliation scans for dropped filesystem events
+- Single-watcher lock, graceful SIGINT/SIGTERM shutdown with a final flush, and atomic vector-index saves that concurrent queries can read safely
 - Parallel ingestion with rayon and bounded SQLite write batches
 - Idempotent re-indexing: an unchanged project performs zero chunk and zero vector writes
 
@@ -51,6 +53,23 @@ reports embed, BM25, HNSW, fusion, and total latencies.
 Terminal output is colored when stdout is a TTY. JSON snippets mark matches
 with `[[term]]`; the terminal renderer converts those markers to color.
 
+### Watch
+
+```sh
+sift watch .                         # watch the project, re-index on changes
+sift watch src docs --debounce-ms 300
+sift watch . --no-embed              # full-text only
+```
+
+`watch` performs a startup scan, then coalesces filesystem events into
+debounced batches. Events inside `.sift`, `.git`, hidden paths, and custom
+excludes are ignored; `.gitignore` is applied by the scanner on every pass.
+A reconciliation scan follows each batch so dropped OS events still converge.
+Only one watcher may hold `.sift/watch.lock`. `SIGINT`/`SIGTERM` trigger a
+final flush and atomic vector-index save before exit. Queries keep working
+during re-indexing through SQLite WAL snapshots and atomic vector-index
+renames.
+
 `sift scan` is an alias for `sift index`. Exclude globs can be added to
 `.sift/config.json` or passed with `--exclude`. `--batch-size` controls files
 per SQLite transaction; `--embed-batch-size` controls ONNX micro-batches.
@@ -85,5 +104,6 @@ cargo test --all-features -- --ignored
 - `src/vector_index.rs` — usearch HNSW index with atomic persistence
 - `src/search/` — safe BM25 queries, HNSW retrieval, RRF fusion, filters, snippets
 - `src/doctor.rs` — chunk/vector consistency checks and rebuild
+- `src/watcher/` — debounced directory watching, event filtering, lock guard, graceful shutdown
 - `src/indexer.rs` — parallel scan → chunk → embed → batched storage pipeline
-- `src/cli.rs` — clap commands (`init`, `status`, `index`, `query`, `model`, `doctor`)
+- `src/cli.rs` — clap commands (`init`, `status`, `index`, `query`, `model`, `doctor`, `watch`)

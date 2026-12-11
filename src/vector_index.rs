@@ -41,12 +41,9 @@ impl VectorIndex {
             std::fs::create_dir_all(parent)?;
         }
 
-        // A stale temp file means a previous save was interrupted; the final
-        // file is still intact, so discard the partial write.
-        let temp = temp_path(&path);
-        if temp.exists() {
-            let _ = std::fs::remove_file(&temp);
-        }
+        // Do not touch `<file>.tmp` here: a concurrent writer may be in the
+        // middle of an atomic save. The final file is always a complete
+        // snapshot, and a stale temp file is overwritten by the next save.
 
         let options = IndexOptions {
             dimensions,
@@ -321,16 +318,17 @@ mod tests {
             index.save_atomic().unwrap();
         }
 
-        // Simulate a crash midway through a later save.
+        // Simulate a crash midway through a later save. Opening must ignore
+        // the partial temp file and load the intact final snapshot.
         std::fs::write(temp_path(&path), b"partial garbage").unwrap();
 
         let index = VectorIndex::open(&path, 4).unwrap();
         assert_eq!(index.len(), 1);
         assert!(index.contains(7));
-        assert!(!temp_path(&path).exists());
 
         index.insert(8, &unit_vector(3, 4)).unwrap();
         index.save_atomic().unwrap();
+        assert!(!temp_path(&path).exists());
         drop(index);
 
         let index = VectorIndex::open(&path, 4).unwrap();

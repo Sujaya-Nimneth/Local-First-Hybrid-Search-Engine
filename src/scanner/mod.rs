@@ -279,6 +279,26 @@ pub fn apply(storage: &mut Storage, diff: &ScanDiff) -> Result<ApplyStats> {
     Ok(stats)
 }
 
+/// Reusable matcher for the built-in and custom exclude globs used by the
+/// scanner. The watcher uses it to discard events that could never be indexed.
+pub struct ExclusionFilter {
+    overrides: Override,
+}
+
+impl ExclusionFilter {
+    /// Build a filter rooted at the project root.
+    pub fn new(project_root: &Path, excludes: &[String]) -> Result<Self> {
+        Ok(Self {
+            overrides: build_overrides(project_root, excludes)?,
+        })
+    }
+
+    /// Whether a project-relative path is excluded.
+    pub fn is_excluded(&self, relative: &Path) -> bool {
+        self.overrides.matched(relative, false).is_ignore()
+    }
+}
+
 /// Coarse file type used for display and future language-aware chunking.
 pub fn file_type_for(path: &Path) -> &'static str {
     let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
@@ -465,6 +485,18 @@ mod tests {
         assert_eq!(file_type_for(Path::new("src/main.rs")), "rust");
         assert_eq!(file_type_for(Path::new("README.md")), "markdown");
         assert_eq!(file_type_for(Path::new("Makefile")), "text");
+    }
+
+    #[test]
+    fn exclusion_filter_matches_custom_and_builtin_rules() {
+        let root = std::path::Path::new("/tmp/project");
+        let filter =
+            ExclusionFilter::new(root, &["*.log".to_string(), "target/**".to_string()]).unwrap();
+
+        assert!(filter.is_excluded(Path::new("debug.log")));
+        assert!(filter.is_excluded(Path::new("target/debug/sift")));
+        assert!(filter.is_excluded(Path::new(".sift/index.db")));
+        assert!(!filter.is_excluded(Path::new("src/lib.rs")));
     }
 
     #[test]
