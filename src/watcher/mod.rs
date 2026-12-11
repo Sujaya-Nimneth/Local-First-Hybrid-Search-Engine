@@ -172,6 +172,11 @@ impl<'a> Watcher<'a> {
 
         let mut report = WatchReport::default();
         let mut pending: HashSet<PathBuf> = HashSet::new();
+        // Reconciliation scans catch events the OS watcher drops under load.
+        // They stop once a scan observes no changes.
+        let reconcile_interval = self.options.debounce.max(Duration::from_millis(500));
+        let mut dirty = true;
+        let mut last_scan = Instant::now();
 
         // Startup scan. Events that arrive during it stay queued.
         self.index_once(0, true, &mut report, on_batch)?;
@@ -187,33 +192,41 @@ impl<'a> Watcher<'a> {
 
             match receiver.recv_timeout(Duration::from_millis(100)) {
                 Ok(paths) => pending.extend(paths),
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
 
-            // Quiet window: drain further batches before indexing.
-            let deadline = Instant::now() + self.options.debounce;
-            while Instant::now() < deadline {
-                if shutdown.load(Ordering::SeqCst) {
-                    break;
+            if !pending.is_empty() {
+                // Quiet window: drain further batches before indexing.
+                let deadline = Instant::now() + self.options.debounce;
+                while Instant::now() < deadline {
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let remaining = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100));
+                    match receiver.recv_timeout(remaining) {
+                        Ok(paths) => pending.extend(paths),
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
                 }
-                let remaining = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(100));
-                match receiver.recv_timeout(remaining) {
-                    Ok(paths) => pending.extend(paths),
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
 
-            if pending.is_empty() {
+                let triggered_paths = pending.len();
+                pending.clear();
+                self.index_once(triggered_paths, false, &mut report, on_batch)?;
+                // Keep reconciling after every batch: a burst may still be
+                // in progress, and events may have been dropped.
+                dirty = true;
+                last_scan = Instant::now();
                 continue;
             }
 
-            let triggered_paths = pending.len();
-            pending.clear();
-            self.index_once(triggered_paths, false, &mut report, on_batch)?;
+            if dirty && last_scan.elapsed() >= reconcile_interval {
+                dirty = self.index_once(0, false, &mut report, on_batch)?;
+                last_scan = Instant::now();
+            }
         }
 
         if let Some(vectors) = self.vectors {
@@ -229,7 +242,7 @@ impl<'a> Watcher<'a> {
         initial: bool,
         totals: &mut WatchReport,
         on_batch: &mut dyn FnMut(WatchBatch),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let report = match (self.embedder, self.vectors) {
             (Some(embedder), Some(vectors)) => indexer::index_with_embeddings(
                 self.storage,
@@ -248,6 +261,7 @@ impl<'a> Watcher<'a> {
         totals.files_deleted += report.deleted;
         totals.vectors_removed += report.vectors_removed;
         totals.errors += report.scan_errors.len() + report.skipped.len();
+        let changed = report.added + report.modified + report.deleted > 0;
 
         on_batch(WatchBatch {
             initial,
@@ -255,7 +269,7 @@ impl<'a> Watcher<'a> {
             report,
         });
 
-        Ok(())
+        Ok(changed)
     }
 }
 

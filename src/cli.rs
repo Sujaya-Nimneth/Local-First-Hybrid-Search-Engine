@@ -669,6 +669,15 @@ fn cmd_watch(
     let cwd = std::env::current_dir()?;
     let config = Config::discover(&cwd)?;
 
+    // Install the handler before acquiring the lock so that observing the
+    // lock file guarantees a graceful shutdown is wired up.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    ctrlc::set_handler(move || {
+        flag.store(true, Ordering::SeqCst);
+    })
+    .map_err(|error| Error::Config(format!("failed to install signal handler: {error}")))?;
+
     let mut watch_paths = Vec::new();
     for path in paths {
         let candidate = if path.is_absolute() {
@@ -737,13 +746,6 @@ fn cmd_watch(
         vectors = Some(VectorIndex::open(&vector_path, loaded.dimensions())?);
         embedder = Some(loaded);
     }
-
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&shutdown);
-    ctrlc::set_handler(move || {
-        flag.store(true, Ordering::SeqCst);
-    })
-    .map_err(|error| Error::Config(format!("failed to install signal handler: {error}")))?;
 
     println!(
         "Watching {} path(s) with a {}ms debounce",

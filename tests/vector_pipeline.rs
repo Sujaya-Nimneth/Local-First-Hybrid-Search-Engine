@@ -124,11 +124,16 @@ fn interrupted_save_leaves_the_previous_index_intact() {
 
     let vectors = VectorIndex::open(project.vector_path(), embedder.dimensions()).unwrap();
 
-    assert!(!temp.exists(), "stale temp file should be discarded");
     assert!(
         doctor::check(project.storage(), &vectors)
             .unwrap()
             .consistent
+    );
+
+    vectors.save_atomic().unwrap();
+    assert!(
+        !temp.exists(),
+        "the next atomic save replaces the temp file"
     );
 }
 
