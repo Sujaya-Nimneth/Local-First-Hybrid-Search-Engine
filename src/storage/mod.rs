@@ -72,6 +72,42 @@ pub struct StoredChunk {
     pub content: String,
 }
 
+/// A BM25 candidate from the FTS5 index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bm25Candidate {
+    /// SQLite `chunks.id`.
+    pub chunk_id: i64,
+    /// Project-relative path.
+    pub path: String,
+    /// First line of the chunk.
+    pub start_line: i64,
+    /// Last line of the chunk.
+    pub end_line: i64,
+    /// Best-effort symbol name.
+    pub symbol_name: Option<String>,
+    /// Chunk text.
+    pub content: String,
+    /// Raw FTS5 BM25 score (lower is better).
+    pub score: f32,
+}
+
+/// Full metadata for a chunk id, used to hydrate vector hits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkDetails {
+    /// SQLite `chunks.id`.
+    pub chunk_id: i64,
+    /// Project-relative path.
+    pub path: String,
+    /// First line of the chunk.
+    pub start_line: i64,
+    /// Last line of the chunk.
+    pub end_line: i64,
+    /// Best-effort symbol name.
+    pub symbol_name: Option<String>,
+    /// Chunk text.
+    pub content: String,
+}
+
 /// Aggregate index statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorageStats {
@@ -297,6 +333,88 @@ impl Storage {
             chunks,
             last_indexed_at,
         })
+    }
+
+    /// Retrieve BM25 candidates for an already-escaped FTS5 MATCH expression.
+    ///
+    /// The expression must be built by the search module; user text is never
+    /// interpolated directly.
+    pub fn bm25_candidates(
+        &self,
+        match_expression: &str,
+        limit: usize,
+    ) -> Result<Vec<Bm25Candidate>> {
+        if match_expression.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id,
+                    f.path,
+                    c.start_line,
+                    c.end_line,
+                    c.symbol_name,
+                    c.content,
+                    bm25(chunks_fts) AS rank_score
+             FROM chunks_fts
+             JOIN chunks c ON c.id = chunks_fts.rowid
+             JOIN files f ON f.id = c.file_id
+             WHERE chunks_fts MATCH ?1
+             ORDER BY rank_score
+             LIMIT ?2",
+        )?;
+
+        let rows = stmt.query_map(params![match_expression, limit as i64], |row| {
+            Ok(Bm25Candidate {
+                chunk_id: row.get(0)?,
+                path: row.get(1)?,
+                start_line: row.get(2)?,
+                end_line: row.get(3)?,
+                symbol_name: row.get(4)?,
+                content: row.get(5)?,
+                score: row.get::<_, f64>(6)? as f32,
+            })
+        })?;
+
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        Ok(candidates)
+    }
+
+    /// Hydrate a set of chunk ids with path, line range, symbol, and content.
+    pub fn chunk_details(&self, ids: &[i64]) -> Result<HashMap<i64, ChunkDetails>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT c.id, f.path, c.start_line, c.end_line, c.symbol_name, c.content
+             FROM chunks c
+             JOIN files f ON f.id = c.file_id
+             WHERE c.id IN ({placeholders})"
+        );
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter().copied()), |row| {
+            Ok(ChunkDetails {
+                chunk_id: row.get(0)?,
+                path: row.get(1)?,
+                start_line: row.get(2)?,
+                end_line: row.get(3)?,
+                symbol_name: row.get(4)?,
+                content: row.get(5)?,
+            })
+        })?;
+
+        let mut details = HashMap::new();
+        for row in rows {
+            let chunk = row?;
+            details.insert(chunk.chunk_id, chunk);
+        }
+        Ok(details)
     }
 
     /// Run a full-text query against indexed chunks, best matches first.
@@ -700,6 +818,62 @@ mod tests {
 
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].content, "stored content");
+    }
+
+    #[test]
+    fn bm25_candidates_are_ranked_and_filterable_by_expression() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_batch(&[
+                (
+                    file("a.rs", "ha"),
+                    vec![chunk(0, "alpha beta alpha"), chunk(1, "gamma")],
+                ),
+                (file("b.rs", "hb"), vec![chunk(0, "alpha")]),
+            ])
+            .unwrap();
+
+        let candidates = storage.bm25_candidates("\"alpha\"", 10).unwrap();
+
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().any(|candidate| candidate.path == "a.rs"));
+        assert!(candidates.iter().any(|candidate| candidate.path == "b.rs"));
+        assert!(candidates[0].score <= candidates[1].score);
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.content.contains("alpha"))
+        );
+    }
+
+    #[test]
+    fn bm25_candidates_handle_empty_expression_and_limit() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_file(&file("a.rs", "ha"), &[chunk(0, "alpha")])
+            .unwrap();
+
+        assert!(storage.bm25_candidates("", 10).unwrap().is_empty());
+        assert!(storage.bm25_candidates("   ", 10).unwrap().is_empty());
+        assert!(storage.bm25_candidates("\"alpha\"", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunk_details_hydrate_vector_hits() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_file(&file("a.rs", "ha"), &[chunk(0, "alpha content")])
+            .unwrap();
+        let ids = storage.all_chunk_ids().unwrap();
+
+        let details = storage.chunk_details(&ids).unwrap();
+
+        assert_eq!(details.len(), 1);
+        let chunk = &details[&ids[0]];
+        assert_eq!(chunk.path, "a.rs");
+        assert_eq!(chunk.content, "alpha content");
+        assert_eq!(chunk.start_line, 1);
+        assert!(storage.chunk_details(&[]).unwrap().is_empty());
     }
 
     #[test]
