@@ -38,6 +38,10 @@ pub enum Error {
     /// The vector index failed or is inconsistent.
     #[error("vector index error: {0}")]
     Vector(String),
+
+    /// A query was invalid or a retrieval stage failed.
+    #[error("search error: {0}")]
+    Search(String),
 }
 
 /// Convenience alias used throughout the crate.
