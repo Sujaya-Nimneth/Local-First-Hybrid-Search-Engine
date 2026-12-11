@@ -15,3 +15,4 @@ pub mod error;
 pub mod indexer;
 pub mod scanner;
 pub mod storage;
+pub mod vector_index;
