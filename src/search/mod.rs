@@ -17,7 +17,7 @@ use crate::vector_index::VectorIndex;
 
 mod bm25;
 mod filter;
-mod rrf;
+pub mod rrf;
 mod snippet;
 
 pub use filter::SearchFilters;
