@@ -15,5 +15,6 @@ pub mod embedder;
 pub mod error;
 pub mod indexer;
 pub mod scanner;
+pub mod search;
 pub mod storage;
 pub mod vector_index;

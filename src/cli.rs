@@ -1,30 +1,44 @@
 //! Command-line interface.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
+use serde::Serialize;
 
 use crate::config::Config;
 use crate::doctor;
 use crate::embedder::{self, Embedder, EmbedderConfig, Model, OnnxEmbedder};
 use crate::error::{Error, Result};
 use crate::indexer::{self, IndexOptions};
+use crate::search::{
+    SearchFilters, SearchMode, SearchOptions, SearchResponse, SearchResult, SearchTimings, Searcher,
+};
 use crate::storage::Storage;
 use crate::vector_index::VectorIndex;
 
 /// Local-first hybrid search engine.
 #[derive(Debug, Parser)]
-#[command(name = "sift", version, about = "Local-first hybrid search engine")]
+#[command(
+    name = "sift",
+    version,
+    about = "Local-first hybrid search engine",
+    args_conflicts_with_subcommands = true
+)]
 pub struct Cli {
+    #[command(flatten)]
+    pub shorthand: QueryArgs,
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 /// Available commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Search the index.
+    Query(QueryArgs),
     /// Initialize a sift index in a directory.
     Init {
         /// Directory to initialize (defaults to the current directory).
@@ -81,21 +95,85 @@ pub enum ModelCommand {
     },
 }
 
+/// Query options, shared by `sift query` and the `sift "<text>"` shorthand.
+#[derive(Debug, Clone, Args)]
+pub struct QueryArgs {
+    /// Query text. Multiple words are joined with spaces.
+    #[arg(value_name = "TEXT")]
+    pub text: Vec<String>,
+    /// Retrieval mode.
+    #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
+    pub mode: ModeArg,
+    /// Maximum number of results.
+    #[arg(long, default_value_t = 10)]
+    pub limit: usize,
+    /// Allowed file extensions, comma-separated (for example `rs,md,pdf`).
+    #[arg(long = "ext", value_delimiter = ',', value_name = "EXT")]
+    pub ext: Vec<String>,
+    /// Path prefix or glob, relative to the project root.
+    #[arg(long, value_name = "PREFIX_OR_GLOB")]
+    pub path: Option<String>,
+    /// RRF rank constant.
+    #[arg(long, default_value_t = 60.0, value_name = "K")]
+    pub k: f32,
+    /// Weight for the BM25 fusion term.
+    #[arg(long, default_value_t = 1.0, value_name = "W")]
+    pub bm25_weight: f32,
+    /// Weight for the vector fusion term.
+    #[arg(long, default_value_t = 1.0, value_name = "W")]
+    pub vector_weight: f32,
+    /// Include BM25/vector ranks and raw scores.
+    #[arg(long)]
+    pub explain: bool,
+    /// Emit structured JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Print per-stage latencies.
+    #[arg(long)]
+    pub timing: bool,
+    /// Never access the network when loading the embedding model.
+    #[arg(long)]
+    pub offline: bool,
+}
+
+/// CLI retrieval mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ModeArg {
+    /// BM25 plus vector retrieval fused with RRF.
+    Hybrid,
+    /// Lexical retrieval only.
+    #[value(name = "bm25")]
+    Bm25,
+    /// Semantic retrieval only.
+    Vector,
+}
+
+impl From<ModeArg> for SearchMode {
+    fn from(mode: ModeArg) -> Self {
+        match mode {
+            ModeArg::Hybrid => Self::Hybrid,
+            ModeArg::Bm25 => Self::Bm25,
+            ModeArg::Vector => Self::Vector,
+        }
+    }
+}
+
 /// Parse arguments and run the requested command.
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Init { path } => cmd_init(&path),
-        Command::Status => cmd_status(),
-        Command::Index {
+        Some(Command::Query(args)) => cmd_query(args),
+        Some(Command::Init { path }) => cmd_init(&path),
+        Some(Command::Status) => cmd_status(),
+        Some(Command::Index {
             path,
             exclude,
             batch_size,
             embed_batch_size,
             offline,
             no_embed,
-        } => cmd_index(
+        }) => cmd_index(
             &path,
             &exclude,
             batch_size,
@@ -103,10 +181,18 @@ pub fn run() -> Result<()> {
             offline,
             no_embed,
         ),
-        Command::Model { command } => match command {
+        Some(Command::Model { command }) => match command {
             ModelCommand::Download { model } => cmd_model_download(model.as_deref()),
         },
-        Command::Doctor { repair, offline } => cmd_doctor(repair, offline),
+        Some(Command::Doctor { repair, offline }) => cmd_doctor(repair, offline),
+        None => {
+            if cli.shorthand.text.is_empty() {
+                return Err(Error::Config(
+                    "no query or command provided; try `sift query \"...\"`".to_string(),
+                ));
+            }
+            cmd_query(cli.shorthand)
+        }
     }
 }
 
@@ -342,6 +428,188 @@ fn cmd_doctor(repair: bool, offline: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn cmd_query(args: QueryArgs) -> Result<()> {
+    if args.text.is_empty() {
+        return Err(Error::Config("query text is required".to_string()));
+    }
+
+    let query = args.text.join(" ");
+    let query = query.trim();
+    let mode: SearchMode = args.mode.into();
+
+    if query.is_empty() {
+        let response = SearchResponse {
+            results: Vec::new(),
+            timings: SearchTimings::default(),
+        };
+        return print_response(query, mode, &response, &args);
+    }
+
+    let cwd = std::env::current_dir()?;
+    let config = Config::discover(&cwd)?;
+    let storage = Storage::open(&config.db_path)?;
+
+    let vectors: Option<VectorIndex>;
+    let embedder: Option<OnnxEmbedder>;
+
+    if mode == SearchMode::Bm25 {
+        vectors = None;
+        embedder = None;
+    } else {
+        let vector_path = config.vector_path();
+        if !vector_path.exists() {
+            return Err(Error::Search(format!(
+                "vector index not found at {}; run `sift index` or use --mode bm25",
+                vector_path.display()
+            )));
+        }
+
+        let embedder_config = EmbedderConfig {
+            offline: args.offline,
+            ..EmbedderConfig::default()
+        };
+        let loaded = OnnxEmbedder::load(&embedder_config)?;
+        let metadata = VectorIndex::metadata(&vector_path)?;
+        if metadata.dimensions != loaded.dimensions() {
+            return Err(Error::Search(format!(
+                "vector index has {} dimensions but the embedder produces {}; run `sift doctor --repair`",
+                metadata.dimensions,
+                loaded.dimensions()
+            )));
+        }
+
+        vectors = Some(VectorIndex::open(&vector_path, loaded.dimensions())?);
+        embedder = Some(loaded);
+    }
+
+    let options = SearchOptions {
+        mode,
+        limit: args.limit,
+        k: args.k,
+        bm25_weight: args.bm25_weight,
+        vector_weight: args.vector_weight,
+        filters: SearchFilters {
+            extensions: args.ext.clone(),
+            path: args.path.clone(),
+        },
+        explain: args.explain,
+    };
+
+    let embedder_ref: Option<&dyn Embedder> =
+        embedder.as_ref().map(|embedder| embedder as &dyn Embedder);
+    let searcher = Searcher::new(&storage, &config.db_path, vectors.as_ref(), embedder_ref);
+    let response = searcher.search(query, &options)?;
+
+    print_response(query, mode, &response, &args)
+}
+
+fn print_response(
+    query: &str,
+    mode: SearchMode,
+    response: &SearchResponse,
+    args: &QueryArgs,
+) -> Result<()> {
+    if args.json {
+        #[derive(Serialize)]
+        struct QueryJson<'a> {
+            query: &'a str,
+            mode: SearchMode,
+            results: &'a [SearchResult],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            timings: Option<&'a SearchTimings>,
+        }
+
+        let payload = QueryJson {
+            query,
+            mode,
+            results: &response.results,
+            timings: args.timing.then_some(&response.timings),
+        };
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|error| Error::Search(error.to_string()))?;
+        println!("{json}");
+        return Ok(());
+    }
+
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    println!(
+        "{} {} {}",
+        paint("Query:", "1", color),
+        paint(&format!("\"{query}\""), "1;37", color),
+        paint(
+            &format!("({}, {} result(s))", mode.as_str(), response.results.len()),
+            "2",
+            color
+        ),
+    );
+
+    if response.results.is_empty() {
+        println!("No results.");
+    } else {
+        for (index, result) in response.results.iter().enumerate() {
+            let location = paint(
+                &format!("{}:{}-{}", result.path, result.start_line, result.end_line),
+                "1;36",
+                color,
+            );
+            let symbol = result
+                .symbol_name
+                .as_deref()
+                .map(|symbol| format!(" {}", paint(&format!("[{symbol}]"), "33", color)))
+                .unwrap_or_default();
+            let score = paint(&format!("score={:.6}", result.score), "32", color);
+            println!("{}. {location}{symbol} {score}", index + 1);
+            println!("   {}", render_snippet(&result.snippet, color));
+
+            if args.explain {
+                let bm25 = result
+                    .bm25_rank
+                    .map(|rank| format!("bm25={rank}"))
+                    .unwrap_or_else(|| "bm25=-".to_string());
+                let vector = result
+                    .vector_rank
+                    .map(|rank| format!("vector={rank}"))
+                    .unwrap_or_else(|| "vector=-".to_string());
+                println!(
+                    "   {}",
+                    paint(&format!("ranks: {bm25} {vector}"), "2", color)
+                );
+            }
+        }
+    }
+
+    if args.timing {
+        let timings = &response.timings;
+        println!(
+            "{} embed={:.2}ms bm25={:.2}ms hnsw={:.2}ms fusion={:.2}ms total={:.2}ms",
+            paint("timings:", "2", color),
+            timings.embed_ms,
+            timings.bm25_ms,
+            timings.hnsw_ms,
+            timings.fusion_ms,
+            timings.total_ms,
+        );
+    }
+
+    Ok(())
+}
+
+fn paint(text: &str, code: &str, color: bool) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn render_snippet(snippet: &str, color: bool) -> String {
+    if color {
+        snippet.replace("[[", "\x1b[1;33m").replace("]]", "\x1b[0m")
+    } else {
+        snippet.replace("[[", "").replace("]]", "")
+    }
 }
 
 fn relative_time(timestamp: i64) -> String {
