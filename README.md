@@ -13,6 +13,9 @@ Local-first hybrid search engine for code and text.
 - Offline quantized ONNX embeddings (`BGESmallENV15Q` by default) cached in the user's local data directory, with micro-batching and memory-bounded ingestion
 - Persistent HNSW vector index (usearch, cosine, f16) keyed directly by SQLite `chunk.id`, with tombstones and crash-safe atomic saves
 - `sift doctor` detects and repairs drift between SQLite chunks and the vector index
+- Hybrid query engine: concurrent BM25 and HNSW retrieval fused with Reciprocal Rank Fusion (`k=60` by default, configurable lexical/semantic weights)
+- FTS5 queries are reduced to quoted alphanumeric terms, so `foo::bar()`, `a-b`, and unterminated quotes never cause syntax errors
+- Structured filters (`--ext`, `--path`), compact highlighted snippets, `--explain` ranks, JSON output, and per-stage timing
 - Parallel ingestion with rayon and bounded SQLite write batches
 - Idempotent re-indexing: an unchanged project performs zero chunk and zero vector writes
 
@@ -28,6 +31,25 @@ sift doctor                  # compare SQLite chunks with the HNSW index
 sift doctor --repair         # rebuild vectors from stored chunk content
 sift status                  # show index statistics
 ```
+
+### Query
+
+```sh
+sift "parse config"                                # shorthand, hybrid by default
+sift query "parse config" --mode hybrid
+sift query "parse config" --mode bm25 --ext rs,md --path src --limit 5
+sift query "parse config" --json --explain --timing
+```
+
+Modes are `hybrid` (default), `bm25`, and `vector`. Hybrid scores use
+`w_bm25 / (k + rank_bm25) + w_vec / (k + rank_vec)`; adjust with `--k`,
+`--bm25-weight`, and `--vector-weight`. `--ext` takes comma-separated
+extensions, `--path` accepts a prefix or glob, and `--limit` caps results.
+`--explain` adds individual BM25/vector ranks and raw scores; `--timing`
+reports embed, BM25, HNSW, fusion, and total latencies.
+
+Terminal output is colored when stdout is a TTY. JSON snippets mark matches
+with `[[term]]`; the terminal renderer converts those markers to color.
 
 `sift scan` is an alias for `sift index`. Exclude globs can be added to
 `.sift/config.json` or passed with `--exclude`. `--batch-size` controls files
@@ -61,6 +83,7 @@ cargo test --all-features -- --ignored
 - `src/chunker/` — unified `Chunk` model, tree-sitter code chunking, Markdown, PDF, text fallback
 - `src/embedder/` — `Embedder` trait, deterministic mock, quantized ONNX backend, model cache
 - `src/vector_index.rs` — usearch HNSW index with atomic persistence
+- `src/search/` — safe BM25 queries, HNSW retrieval, RRF fusion, filters, snippets
 - `src/doctor.rs` — chunk/vector consistency checks and rebuild
 - `src/indexer.rs` — parallel scan → chunk → embed → batched storage pipeline
-- `src/cli.rs` — clap commands (`init`, `status`, `index`, `model`, `doctor`)
+- `src/cli.rs` — clap commands (`init`, `status`, `index`, `query`, `model`, `doctor`)
