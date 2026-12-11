@@ -7,6 +7,7 @@
 //! - [`scanner`] walks the filesystem, hashes files, and diffs against the index.
 //! - [`cli`] exposes the user-facing commands.
 
+pub mod chunker;
 pub mod cli;
 pub mod config;
 pub mod error;
