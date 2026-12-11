@@ -63,6 +63,58 @@ fn init_scan_and_status_work_end_to_end() {
 }
 
 #[test]
+fn index_reports_structured_pdf_warnings_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let init = sift().current_dir(dir.path()).arg("init").output().unwrap();
+    assert!(init.status.success());
+
+    fs::write(dir.path().join("good.md"), "# Good\n\nsearchable\n").unwrap();
+    fs::write(dir.path().join("broken.pdf"), b"%PDF-1.4\nbroken").unwrap();
+
+    let first = sift()
+        .current_dir(dir.path())
+        .args(["index", "."])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(
+        stdout.contains("skipped:   1"),
+        "unexpected stdout: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        stderr.contains("\"event\":\"skipped_file\""),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("\"kind\":\"pdf\""),
+        "unexpected stderr: {stderr}"
+    );
+
+    let second = sift()
+        .current_dir(dir.path())
+        .args(["index", "."])
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        stdout.contains("skipped:   0"),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Indexed 0 file(s)"),
+        "unexpected stdout: {stdout}"
+    );
+}
+
+#[test]
 fn status_without_init_fails_with_guidance() {
     let dir = tempfile::tempdir().unwrap();
 

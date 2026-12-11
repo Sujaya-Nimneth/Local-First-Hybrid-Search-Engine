@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use sift::config::Config;
+use sift::indexer::{self, IndexOptions, IndexReport};
 use sift::scanner::{self, ScanDiff, ScanOptions};
 use sift::storage::Storage;
 
@@ -39,6 +40,14 @@ impl TestProject {
 
     pub fn storage(&self) -> &Storage {
         &self.storage
+    }
+
+    pub fn storage_mut(&mut self) -> &mut Storage {
+        &mut self.storage
+    }
+
+    pub fn index(&mut self, options: &IndexOptions) -> IndexReport {
+        indexer::index(&mut self.storage, &self.config.root, options).expect("index project")
     }
 
     pub fn write(&self, relative: &str, contents: impl AsRef<[u8]>) {
