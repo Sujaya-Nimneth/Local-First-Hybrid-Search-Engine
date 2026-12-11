@@ -1,13 +1,13 @@
 //! Command-line interface.
 
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::scanner::{self, ScanOptions};
+use crate::indexer::{self, IndexOptions};
 use crate::storage::Storage;
 
 /// Local-first hybrid search engine.
@@ -30,12 +30,16 @@ pub enum Command {
     /// Show index statistics.
     Status,
     /// Scan a directory and update the index.
-    Scan {
-        /// Directory to scan. Must be inside the initialized project.
+    #[command(alias = "scan")]
+    Index {
+        /// Directory to index. Must be inside the initialized project.
         path: PathBuf,
         /// Additional exclude glob, relative to the project root. Repeatable.
         #[arg(long = "exclude", value_name = "GLOB")]
         exclude: Vec<String>,
+        /// Maximum files per SQLite write transaction.
+        #[arg(long, default_value_t = 64, value_name = "N")]
+        batch_size: usize,
     },
 }
 
@@ -46,7 +50,11 @@ pub fn run() -> Result<()> {
     match cli.command {
         Command::Init { path } => cmd_init(&path),
         Command::Status => cmd_status(),
-        Command::Scan { path, exclude } => cmd_scan(&path, &exclude),
+        Command::Index {
+            path,
+            exclude,
+            batch_size,
+        } => cmd_index(&path, &exclude, batch_size),
     }
 }
 
@@ -80,7 +88,7 @@ fn cmd_status() -> Result<()> {
     Ok(())
 }
 
-fn cmd_scan(path: &Path, extra_excludes: &[String]) -> Result<()> {
+fn cmd_index(path: &Path, extra_excludes: &[String], batch_size: usize) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let config = Config::discover(&cwd)?;
 
@@ -103,23 +111,21 @@ fn cmd_scan(path: &Path, extra_excludes: &[String]) -> Result<()> {
     let mut excludes = config.exclude.clone();
     excludes.extend(extra_excludes.iter().cloned());
 
-    let started = Instant::now();
     let mut storage = Storage::open(&config.db_path)?;
-    let index = storage.load_index()?;
-    let options = ScanOptions {
-        project_root: config.root.clone(),
-        excludes,
-    };
-    let diff = scanner::scan(&scan_root, &options, &index)?;
+    let mut options = IndexOptions::new(&config.root);
+    options.scan.excludes = excludes;
+    options.batch_size = batch_size;
+    let report = indexer::index(&mut storage, &scan_root, &options)?;
 
-    println!("Scanning {}", scan_root.display());
-    println!("  added:     {}", diff.added.len());
-    println!("  modified:  {}", diff.modified.len());
-    println!("  unchanged: {}", diff.unchanged.len());
-    println!("  deleted:   {}", diff.deleted.len());
-    println!("  binary:    {}", diff.skipped_binary.len());
+    println!("Indexing {}", scan_root.display());
+    println!("  added:     {}", report.added);
+    println!("  modified:  {}", report.modified);
+    println!("  unchanged: {}", report.unchanged);
+    println!("  deleted:   {}", report.deleted);
+    println!("  skipped:   {}", report.skipped.len());
+    println!("  binary:    {}", report.binary);
 
-    for error in &diff.errors {
+    for error in &report.scan_errors {
         if error.path.is_empty() {
             eprintln!("warning: {}", error.message);
         } else {
@@ -127,12 +133,19 @@ fn cmd_scan(path: &Path, extra_excludes: &[String]) -> Result<()> {
         }
     }
 
-    let applied = scanner::apply(&mut storage, &diff)?;
+    for skipped in &report.skipped {
+        let warning = serde_json::json!({
+            "event": "skipped_file",
+            "path": skipped.path,
+            "kind": skipped.kind,
+            "reason": skipped.reason,
+        });
+        eprintln!("{warning}");
+    }
+
     println!(
-        "Indexed {} file(s), removed {} in {:.2?}",
-        applied.indexed,
-        applied.deleted,
-        started.elapsed()
+        "Indexed {} file(s) ({} chunk(s)), removed {} in {:.2?}",
+        report.files_written, report.chunks_written, report.deleted, report.elapsed
     );
     Ok(())
 }
