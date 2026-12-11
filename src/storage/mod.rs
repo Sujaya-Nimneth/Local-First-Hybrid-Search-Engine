@@ -63,6 +63,15 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// A stored chunk with its database id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChunk {
+    /// SQLite `chunks.id`.
+    pub id: i64,
+    /// Chunk text.
+    pub content: String,
+}
+
 /// Aggregate index statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorageStats {
@@ -130,7 +139,7 @@ impl Storage {
     pub fn upsert_file(&mut self, file: &FileRecord, chunks: &[ChunkInput]) -> Result<i64> {
         let indexed_at = now_unix();
         let tx = self.conn.transaction()?;
-        let file_id = write_file(&tx, file, chunks, indexed_at)?;
+        let (file_id, _) = write_file(&tx, file, chunks, indexed_at)?;
         tx.commit()?;
         Ok(file_id)
     }
@@ -151,6 +160,28 @@ impl Storage {
         }
         tx.commit()?;
         Ok(files.len())
+    }
+
+    /// Like [`Storage::upsert_batch`], but returns the inserted chunk ids for
+    /// each file, in the same order as the input. Files with no chunks return
+    /// an empty vector.
+    pub fn upsert_batch_with_ids(
+        &mut self,
+        files: &[(FileRecord, Vec<ChunkInput>)],
+    ) -> Result<Vec<Vec<i64>>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let indexed_at = now_unix();
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::with_capacity(files.len());
+        for (file, chunks) in files {
+            let (_, chunk_ids) = write_file(&tx, file, chunks, indexed_at)?;
+            ids.push(chunk_ids);
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Delete a file and its chunks. Returns whether a row was removed.
@@ -176,6 +207,63 @@ impl Storage {
         }
         tx.commit()?;
         Ok(removed)
+    }
+
+    /// Every chunk id currently stored, ordered by id.
+    pub fn all_chunk_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM chunks ORDER BY id")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    /// Every stored chunk id and content, ordered by id.
+    pub fn all_chunks(&self) -> Result<Vec<StoredChunk>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, content FROM chunks ORDER BY id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredChunk {
+                id: row.get(0)?,
+                content: row.get(1)?,
+            })
+        })?;
+        let mut chunks = Vec::new();
+        for row in rows {
+            chunks.push(row?);
+        }
+        Ok(chunks)
+    }
+
+    /// Chunk ids grouped by file path, for vector tombstones.
+    pub fn chunk_ids_for_paths(&self, paths: &[String]) -> Result<HashMap<String, Vec<i64>>> {
+        let mut grouped = HashMap::new();
+        if paths.is_empty() {
+            return Ok(grouped);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id
+             FROM chunks c
+             JOIN files f ON f.id = c.file_id
+             WHERE f.path = ?1
+             ORDER BY c.chunk_index",
+        )?;
+
+        for path in paths {
+            let rows = stmt.query_map([path], |row| row.get(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            if !ids.is_empty() {
+                grouped.insert(path.clone(), ids);
+            }
+        }
+        Ok(grouped)
     }
 
     /// Index statistics for `sift status`.
@@ -235,7 +323,7 @@ fn write_file(
     file: &FileRecord,
     chunks: &[ChunkInput],
     indexed_at: i64,
-) -> Result<i64> {
+) -> Result<(i64, Vec<i64>)> {
     conn.execute(
         "INSERT INTO files (path, blake3_hash, mtime, size, file_type, indexed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -263,25 +351,31 @@ fn write_file(
 
     conn.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])?;
 
+    let mut chunk_ids = Vec::with_capacity(chunks.len());
     {
         let mut stmt = conn.prepare(
             "INSERT INTO chunks
                  (file_id, chunk_index, start_line, end_line, symbol_name, content)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             RETURNING id",
         )?;
         for chunk in chunks {
-            stmt.execute(params![
-                file_id,
-                chunk.chunk_index,
-                chunk.start_line,
-                chunk.end_line,
-                chunk.symbol_name,
-                chunk.content
-            ])?;
+            let chunk_id: i64 = stmt.query_row(
+                params![
+                    file_id,
+                    chunk.chunk_index,
+                    chunk.start_line,
+                    chunk.end_line,
+                    chunk.symbol_name,
+                    chunk.content
+                ],
+                |row| row.get(0),
+            )?;
+            chunk_ids.push(chunk_id);
         }
     }
 
-    Ok(file_id)
+    Ok((file_id, chunk_ids))
 }
 
 fn remove_file(conn: &Connection, path: &str) -> Result<bool> {
@@ -534,6 +628,63 @@ mod tests {
 
         assert_eq!(storage.stats().unwrap().files, 0);
         assert!(storage.search_chunks("good", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_upsert_returns_chunk_ids_in_file_order() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let files = vec![
+            (
+                file("a.rs", "hash-a"),
+                vec![chunk(0, "alpha one"), chunk(1, "alpha two")],
+            ),
+            (file("b.rs", "hash-b"), vec![chunk(0, "beta")]),
+        ];
+
+        let ids = storage.upsert_batch_with_ids(&files).unwrap();
+
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0].len(), 2);
+        assert_eq!(ids[1].len(), 1);
+        let all_ids = storage.all_chunk_ids().unwrap();
+        for id in ids.iter().flatten() {
+            assert!(all_ids.contains(id));
+        }
+    }
+
+    #[test]
+    fn chunk_ids_for_paths_groups_by_file() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_batch(&[
+                (
+                    file("a.rs", "ha"),
+                    vec![chunk(0, "alpha"), chunk(1, "more alpha")],
+                ),
+                (file("b.rs", "hb"), vec![chunk(0, "beta")]),
+            ])
+            .unwrap();
+
+        let grouped = storage
+            .chunk_ids_for_paths(&["a.rs".to_string(), "missing.rs".to_string()])
+            .unwrap();
+
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped["a.rs"].len(), 2);
+        assert!(!grouped.contains_key("missing.rs"));
+    }
+
+    #[test]
+    fn all_chunks_returns_content() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_file(&file("a.rs", "ha"), &[chunk(0, "stored content")])
+            .unwrap();
+
+        let chunks = storage.all_chunks().unwrap();
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].content, "stored content");
     }
 
     #[test]

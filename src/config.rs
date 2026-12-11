@@ -21,6 +21,9 @@ pub const DB_FILE: &str = "index.db";
 /// Configuration file name inside [`SIFT_DIR`].
 pub const CONFIG_FILE: &str = "config.json";
 
+/// Vector index file name inside [`SIFT_DIR`].
+pub const VECTOR_FILE: &str = "vectors.usearch";
+
 /// On-disk configuration stored at `.sift/config.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigFile {
@@ -64,6 +67,11 @@ impl Config {
             exclude: load_exclude(&config_path)?,
             sift_dir,
         })
+    }
+
+    /// Path to the persistent HNSW vector index.
+    pub fn vector_path(&self) -> PathBuf {
+        self.sift_dir.join(VECTOR_FILE)
     }
 
     /// Discover the project root by walking up from `start`.
@@ -123,6 +131,7 @@ mod tests {
         assert_eq!(config.root, dir.path().canonicalize().unwrap());
         assert!(config.sift_dir.is_dir());
         assert!(config.db_path.ends_with(".sift/index.db"));
+        assert!(config.vector_path().ends_with(".sift/vectors.usearch"));
         assert!(config.sift_dir.join(CONFIG_FILE).is_file());
         assert!(config.exclude.is_empty());
     }
