@@ -24,11 +24,27 @@ pub(crate) fn split_lines(
     symbol: Option<String>,
     options: &ChunkOptions,
 ) -> Vec<Chunk> {
+    split_lines_prefixed(lines, first_line, language, symbol, None, options)
+}
+
+/// Like [`split_lines`], but prepends a synthetic `prefix` (for example a
+/// Markdown heading breadcrumb) to every chunk. The prefix does not consume
+/// line numbers; ranges still refer to the body lines in `lines`.
+pub(crate) fn split_lines_prefixed(
+    lines: &[&str],
+    first_line: usize,
+    language: &str,
+    symbol: Option<String>,
+    prefix: Option<&str>,
+    options: &ChunkOptions,
+) -> Vec<Chunk> {
     if lines.is_empty() {
         return Vec::new();
     }
 
-    let max_chars = options.max_chars.max(1);
+    let prefix_chars = prefix.map(|prefix| prefix.chars().count() + 2).unwrap_or(0);
+    let max_chars = options.max_chars.max(prefix_chars + 1);
+    let body_budget = max_chars.saturating_sub(prefix_chars).max(1);
     let overlap = options.overlap_lines.min(lines.len().saturating_sub(1));
     let mut chunks = Vec::new();
     let mut start = 0usize;
@@ -39,7 +55,7 @@ pub(crate) fn split_lines(
 
         while end < lines.len() {
             let line_chars = lines[end].chars().count() + 1;
-            if end > start && chars + line_chars > max_chars {
+            if end > start && chars + line_chars > body_budget {
                 break;
             }
             chars += line_chars;
@@ -55,8 +71,14 @@ pub(crate) fn split_lines(
         }
 
         if content_end > start {
+            let body = lines[start..content_end].join("\n");
+            let content = match prefix {
+                Some(prefix) => format!("{prefix}\n\n{body}"),
+                None => body,
+            };
+
             chunks.push(Chunk {
-                content: lines[start..content_end].join("\n"),
+                content,
                 start_line: (first_line + start) as i64,
                 end_line: (first_line + content_end - 1) as i64,
                 symbol_name: symbol.clone(),

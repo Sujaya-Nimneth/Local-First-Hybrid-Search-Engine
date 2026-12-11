@@ -8,6 +8,8 @@
 use std::path::Path;
 
 mod code;
+mod markdown;
+mod pdf;
 mod text;
 
 pub use code::language_for_path;
@@ -71,16 +73,46 @@ impl ChunkError {
 pub enum DocumentKind {
     /// A supported source language.
     Code(&'static str),
+    /// Markdown, chunked by heading hierarchy.
+    Markdown,
+    /// PDF text extraction.
+    Pdf,
     /// Plain text or an unsupported format.
     Text,
 }
 
-/// Select the chunking strategy for a path.
-pub fn classify(path: &Path) -> DocumentKind {
+/// Select the chunking strategy for a path and its contents.
+pub fn classify(path: &Path, bytes: &[u8]) -> DocumentKind {
+    if is_pdf(path, bytes) {
+        return DocumentKind::Pdf;
+    }
+    if is_markdown(path) {
+        return DocumentKind::Markdown;
+    }
     match language_for_path(path) {
         Some(language) => DocumentKind::Code(language),
         None => DocumentKind::Text,
     }
+}
+
+fn is_pdf(path: &Path, bytes: &[u8]) -> bool {
+    let extension_is_pdf = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
+
+    extension_is_pdf || bytes.starts_with(b"%PDF-")
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdx"
+            )
+        })
 }
 
 /// Chunk a file's bytes.
@@ -93,7 +125,12 @@ pub fn chunk_file(
     bytes: &[u8],
     options: &ChunkOptions,
 ) -> Result<Vec<Chunk>, ChunkError> {
-    match classify(path) {
+    match classify(path, bytes) {
+        DocumentKind::Pdf => pdf::chunk(bytes, options),
+        DocumentKind::Markdown => {
+            let source = String::from_utf8_lossy(bytes);
+            Ok(markdown::chunk(&source, options))
+        }
         DocumentKind::Code(language) => {
             let source = String::from_utf8_lossy(bytes);
             Ok(code::chunk(language, &source, options))
@@ -111,16 +148,55 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn classifies_supported_code_languages() {
+    fn classifies_supported_documents() {
         assert_eq!(
-            classify(Path::new("src/lib.rs")),
+            classify(Path::new("src/lib.rs"), b"fn main() {}"),
             DocumentKind::Code("rust")
         );
         assert_eq!(
-            classify(Path::new("web/app.tsx")),
+            classify(Path::new("web/app.tsx"), b"export {}"),
             DocumentKind::Code("tsx")
         );
-        assert_eq!(classify(Path::new("README.md")), DocumentKind::Text);
+        assert_eq!(
+            classify(Path::new("README.md"), b"# Title"),
+            DocumentKind::Markdown
+        );
+        assert_eq!(
+            classify(Path::new("paper.pdf"), b"%PDF-1.4"),
+            DocumentKind::Pdf
+        );
+        assert_eq!(
+            classify(Path::new("archive.bin"), b"%PDF-1.4"),
+            DocumentKind::Pdf
+        );
+    }
+
+    #[test]
+    fn corrupted_pdf_is_reported_not_panicked() {
+        let error = chunk_file(
+            Path::new("broken.pdf"),
+            b"%PDF-1.4\nnot really a pdf",
+            &ChunkOptions::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), "pdf");
+    }
+
+    #[test]
+    fn markdown_dispatch_preserves_heading_context() {
+        let chunks = chunk_file(
+            Path::new("guide.md"),
+            b"# Top\n\nbody\n\n## Child\n\nnested\n",
+            &ChunkOptions::default(),
+        )
+        .unwrap();
+
+        let child = chunks
+            .iter()
+            .find(|chunk| chunk.symbol_name.as_deref() == Some("Child"))
+            .unwrap();
+        assert!(child.content.starts_with("# Top\n## Child\n\n"));
     }
 
     #[test]
