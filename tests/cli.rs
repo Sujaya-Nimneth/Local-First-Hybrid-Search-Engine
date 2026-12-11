@@ -156,6 +156,157 @@ fn offline_index_without_cached_model_fails_with_guidance() {
     );
 }
 
+fn setup_query_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+
+    let init = sift().current_dir(dir.path()).arg("init").output().unwrap();
+    assert!(init.status.success());
+
+    fs::create_dir_all(dir.path().join("docs")).unwrap();
+    fs::write(
+        dir.path().join("hello.rs"),
+        "pub fn hello_world() { println!(\"hello\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("docs/guide.md"),
+        "# Guide\n\nhello world and parse_config\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("notes.txt"), "unrelated notes\n").unwrap();
+
+    let index = sift()
+        .current_dir(dir.path())
+        .args(["index", ".", "--no-embed"])
+        .output()
+        .unwrap();
+    assert!(
+        index.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+
+    dir
+}
+
+#[test]
+fn query_json_reports_results_ranks_and_timings() {
+    let dir = setup_query_project();
+
+    let output = sift()
+        .current_dir(dir.path())
+        .args([
+            "query",
+            "hello",
+            "--mode",
+            "bm25",
+            "--json",
+            "--explain",
+            "--timing",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["mode"], "bm25");
+    let results = value["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    assert!(results.iter().any(|result| result["path"] == "hello.rs"));
+    assert!(results[0]["bm25_rank"].is_number());
+    assert!(value["timings"]["total_ms"].is_number());
+}
+
+#[test]
+fn query_shorthand_and_special_characters_work() {
+    let dir = setup_query_project();
+
+    let shorthand = sift()
+        .current_dir(dir.path())
+        .args(["hello", "--mode", "bm25"])
+        .output()
+        .unwrap();
+    assert!(
+        shorthand.status.success(),
+        "shorthand failed: {}",
+        String::from_utf8_lossy(&shorthand.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&shorthand.stdout);
+    assert!(stdout.contains("hello.rs"), "unexpected output: {stdout}");
+
+    let special = sift()
+        .current_dir(dir.path())
+        .args(["query", "hello::world()", "--mode", "bm25", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        special.status.success(),
+        "special-character query failed: {}",
+        String::from_utf8_lossy(&special.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&special.stdout).unwrap();
+    assert!(!value["results"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn query_filters_and_empty_queries_are_handled() {
+    let dir = setup_query_project();
+
+    let by_extension = sift()
+        .current_dir(dir.path())
+        .args(["query", "hello", "--mode", "bm25", "--json", "--ext", "md"])
+        .output()
+        .unwrap();
+    assert!(by_extension.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&by_extension.stdout).unwrap();
+    let results = value["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    assert!(
+        results
+            .iter()
+            .all(|result| result["path"].as_str().unwrap().ends_with(".md"))
+    );
+
+    let by_path = sift()
+        .current_dir(dir.path())
+        .args([
+            "query", "hello", "--mode", "bm25", "--json", "--path", "docs",
+        ])
+        .output()
+        .unwrap();
+    assert!(by_path.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&by_path.stdout).unwrap();
+    let results = value["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    assert!(
+        results
+            .iter()
+            .all(|result| result["path"].as_str().unwrap().starts_with("docs/"))
+    );
+
+    let empty = sift()
+        .current_dir(dir.path())
+        .args(["query", "", "--mode", "bm25", "--json"])
+        .output()
+        .unwrap();
+    assert!(empty.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert!(value["results"].as_array().unwrap().is_empty());
+
+    let missing = sift()
+        .current_dir(dir.path())
+        .args(["query"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("query text is required"));
+}
+
 #[test]
 fn doctor_reports_missing_vectors_for_fts_only_index() {
     let dir = tempfile::tempdir().unwrap();
