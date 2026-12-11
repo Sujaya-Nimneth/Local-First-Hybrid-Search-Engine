@@ -26,6 +26,18 @@ pub enum Error {
     /// A path was missing, not a directory, or outside the project root.
     #[error("invalid path: {0}")]
     InvalidPath(String),
+
+    /// The embedding backend failed.
+    #[error("embedding error: {0}")]
+    Embedding(String),
+
+    /// An embedding model is required but not available.
+    #[error("embedding model unavailable: {0}")]
+    ModelUnavailable(String),
+
+    /// The vector index failed or is inconsistent.
+    #[error("vector index error: {0}")]
+    Vector(String),
 }
 
 /// Convenience alias used throughout the crate.
